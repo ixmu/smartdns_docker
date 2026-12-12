@@ -80,6 +80,7 @@ jobs:
           git clone --depth 1 --branch "${{ needs.prepare.outputs.version }}" \
             "https://github.com/${UPSTREAM_REPO}.git" src
           cp Dockerfile src/Dockerfile
+          cp docker-entrypoint.sh src/docker-entrypoint.sh
           cp -r smartdns src/smartdns
 
       - name: Set up Docker Buildx

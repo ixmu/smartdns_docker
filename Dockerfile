@@ -40,7 +40,7 @@ RUN cd /build/smartdns && \
     export LDFLAGS="-L /opt/build/lib -L /opt/build/lib64" && \
     export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" && \
     rm -fr /build/smartdns/package/*.tar.gz && \
-    sh ./package/build-pkg.sh --platform linux --arch `dpkg --print-architecture` --with-ui --static && \
+    sh ./package/build-pkg.sh --platform linux --arch `dpkg --print-architecture` --static && \
     \
     ( cd package && tar -xvf *.tar.gz && chmod a+x smartdns/etc/init.d/smartdns ) && \
     \
@@ -59,13 +59,16 @@ LABEL org.opencontainers.image.title="smartdns" \
       org.opencontainers.image.version="${SMARTDNS_VERSION}" \
       org.opencontainers.image.source="https://github.com/pymumu/smartdns"
 COPY --from=smartdns-builder /release/ /
-# 使用本仓库预设的 smartdns 配置文件覆盖默认配置，
-# 保证容器在未挂载 /etc/smartdns 时也能开箱即用。
-# 构建上下文（build context）需要在根目录下包含本仓库的 smartdns/ 目录。
-COPY smartdns/smartdns.conf /etc/smartdns/smartdns.conf
-COPY smartdns/hosts.conf /etc/smartdns/hosts.conf
-COPY smartdns/direct-domain-list.conf /etc/smartdns/direct-domain-list.conf
-COPY smartdns/proxy-domain-list.conf /etc/smartdns/proxy-domain-list.conf
-EXPOSE 53/udp 6080/tcp
-VOLUME ["/etc/smartdns/", "/var/lib/smartdns/"]
-CMD ["/usr/sbin/smartdns", "-f", "-x"]
+# DoH/DoT upstream certificate verification needs the CA bundle in the final image.
+COPY --from=smartdns-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+# Keep defaults outside /etc/smartdns so a bind mount cannot hide them. The
+# entrypoint seeds an empty mounted configuration directory before startup.
+COPY smartdns/ /usr/share/smartdns/defaults/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
+
+EXPOSE 53/udp 53/tcp
+VOLUME ["/etc/smartdns/", "/var/lib/smartdns/", "/var/log/smartdns/"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["/usr/sbin/smartdns", "-f", "-x", "-c", "/etc/smartdns/smartdns.conf"]
