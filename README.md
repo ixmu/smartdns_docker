@@ -50,6 +50,7 @@ docker compose up -d
 - 国际域名的 AAAA 查询返回 SOA，即仅使用 IPv4；该规则不缓存，保持原有模板行为。
 - DNS 缓存保存在 `/var/lib/smartdns/smartdns.cache`，容器重启后仍可复用。
 - 日志和审计日志写入 `/var/log/smartdns`。
+- 主运行日志级别为 `warn`，仅记录警告和错误；审计日志由 `audit-enable` 独立控制。
 
 域名清单由 GitHub Actions 每 4 小时更新；拉取最新仓库后重启容器即可加载新清单。
 

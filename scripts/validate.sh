@@ -78,6 +78,7 @@ if grep -RInE 'plugin[[:space:]]+smartdns_ui\.so|smartdns-ui\.|martdns-ui\.|--wi
 fi
 
 conf=smartdns/smartdns.conf
+grep -Eq '^[[:space:]]*log-level[[:space:]]+warn$' "$conf" || fail "log-level must be warn"
 grep -Eq '^[[:space:]]*audit-file-mode[[:space:]]+644$' "$conf" || fail "audit-file-mode is not configured"
 [ "$(grep -cE '^[[:space:]]*log-file-mode[[:space:]]+' "$conf")" -eq 1 ] || fail "log-file-mode must be configured exactly once"
 grep -Eq '^[[:space:]]*cache-persist[[:space:]]+yes$' "$conf" || fail "persistent cache is not enabled"
