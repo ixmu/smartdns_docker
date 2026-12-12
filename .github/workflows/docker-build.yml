@@ -10,17 +10,24 @@ on:
   schedule:
     - cron: "0 0 * * 0"
 
+concurrency:
+  group: repository-main-writer
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 env:
   UPSTREAM_REPO: pymumu/smartdns
   IMAGE_NAME: smartdns
   LAST_VERSION_FILE: .github/state/last_version.txt
-  # 新增：定义 Docker Hub 用户名环境变量，需在 GitHub Secrets 中配置
-  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }} 
+  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
 
 jobs:
-  # 步骤 1：确定版本号
+  # 步骤 1：确定并校验版本号
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
@@ -29,55 +36,77 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate repository
+        run: ./scripts/validate.sh
+
       - name: Determine SmartDNS version
         id: ver
         env:
           MANUAL_VERSION: ${{ github.event.inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -euo pipefail
+
+          validate_version() {
+            local version="$1"
+            if [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "::error::Invalid SmartDNS version '$version'; use 1-128 Docker-safe tag characters, starting with a letter or digit" >&2
+              exit 1
+            fi
+          }
+
           mkdir -p "$(dirname "$LAST_VERSION_FILE")"
-          VERSION=""
-          if [ -n "$MANUAL_VERSION" ]; then
-            VERSION="$MANUAL_VERSION"
+          version=""
+
+          if [ -n "${MANUAL_VERSION:-}" ]; then
+            version="$MANUAL_VERSION"
           else
-            API_RESPONSE="$(curl -fsSL \
-              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            if ! api_response="$(curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" || true)"
-            VERSION="$(printf '%s' "$API_RESPONSE" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/' || true)"
-            if [ -z "$VERSION" ] && [ -f "$LAST_VERSION_FILE" ]; then
-              VERSION="$(cat "$LAST_VERSION_FILE")"
+              "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest")"; then
+              echo "::warning::Unable to query the latest GitHub release; falling back to ${LAST_VERSION_FILE}" >&2
+              api_response=""
+            fi
+            version="$(printf '%s\n' "$api_response" | sed -nE 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
+            if [ -z "$version" ] && [ -f "$LAST_VERSION_FILE" ]; then
+              version="$(tr -d '\r\n' < "$LAST_VERSION_FILE")"
             fi
           fi
-          if [ -z "$VERSION" ]; then
+
+          if [ -z "$version" ]; then
+            echo "::error::Unable to determine a SmartDNS version" >&2
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          validate_version "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
-  # 步骤 2：使用原生机器分别构建 amd64 和 arm64 架构（速度极快）
+  # 步骤 2：使用原生机器分别构建 amd64 和 arm64 架构
   build-by-arch:
     needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
           - runner: ubuntu-latest
             platform: linux/amd64
             arch_tag: amd64
-          - runner: ubuntu-24.04-arm # 使用 GitHub 官方原生 ARM64 机器！
+          - runner: ubuntu-24.04-arm
             platform: linux/arm64
             arch_tag: arm64
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      # 移除了 packages: write (DockerHub 不依赖 GitHub packages 权限)
-
     steps:
       - name: Checkout docker repo
         uses: actions/checkout@v4
 
       - name: Clone SmartDNS source
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          git clone --depth 1 --branch "${{ needs.prepare.outputs.version }}" \
+          set -euo pipefail
+          git clone --depth 1 --branch "$VERSION" \
             "https://github.com/${UPSTREAM_REPO}.git" src
           cp Dockerfile src/Dockerfile
           cp docker-entrypoint.sh src/docker-entrypoint.sh
@@ -86,14 +115,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 替换为 Docker Hub 登录
       - name: Login to DockerHub
         uses: docker/login-action@v3
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # 启用 GHA 缓存，加快构建速度，推送到 Docker Hub
       - name: Build and push by digest
         uses: docker/build-push-action@v6
         with:
@@ -111,9 +138,9 @@ jobs:
   merge-tags:
     needs: [prepare, build-by-arch]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
-
     steps:
       - name: Checkout docker repo
         uses: actions/checkout@v4
@@ -124,7 +151,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 替换为 Docker Hub 登录
       - name: Login to DockerHub
         uses: docker/login-action@v3
         with:
@@ -132,33 +158,37 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Create and push manifest
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ env.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
         run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          REPO="${{ env.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}"
+          set -euo pipefail
+          : "${DOCKERHUB_USERNAME:?DOCKERHUB_USERNAME secret is required}"
+          : "${VERSION:?VERSION is required}"
 
-          # 创建版本 Manifest 并推送
-          docker buildx imagetools create -t ${REPO}:${VERSION} \
-            ${REPO}:${VERSION}-amd64 \
-            ${REPO}:${VERSION}-arm64
+          docker buildx imagetools create -t "${REPO}:${VERSION}" \
+            "${REPO}:${VERSION}-amd64" \
+            "${REPO}:${VERSION}-arm64"
 
-          # 创建 latest Manifest 并推送
-          docker buildx imagetools create -t ${REPO}:latest \
-            ${REPO}:${VERSION}-amd64 \
-            ${REPO}:${VERSION}-arm64
+          docker buildx imagetools create -t "${REPO}:latest" \
+            "${REPO}:${VERSION}-amd64" \
+            "${REPO}:${VERSION}-arm64"
 
-      # 记录最新构建的版本并提交
-      - name: Record and Commit version
+      - name: Record and commit version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p "$(dirname "$LAST_VERSION_FILE")"
-          echo -n "${{ needs.prepare.outputs.version }}" > "$LAST_VERSION_FILE"
+          printf '%s' "$VERSION" > "$LAST_VERSION_FILE"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$LAST_VERSION_FILE"
+
           if git diff --staged --quiet; then
-            echo "版本记录无变化，跳过提交"
+            echo "Version record is unchanged; nothing to commit"
           else
-            git commit -m "chore: update last built smartdns version to ${{ needs.prepare.outputs.version }}"
+            git commit -m "chore: update last built smartdns version to ${VERSION}"
             git fetch origin main
             git rebase origin/main
             git push origin HEAD:main

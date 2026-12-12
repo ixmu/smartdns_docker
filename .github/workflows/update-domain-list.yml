@@ -4,64 +4,170 @@ on:
   workflow_dispatch:
 
   schedule:
-    - cron: 0 */4 * * *
+    - cron: "0 */4 * * *"
+
+concurrency:
+  group: repository-main-writer
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  LC_ALL: C
 
 jobs:
-  Smartdns-GFWList:
+  update-domain-lists:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v3
+      - name: Checkout main branch
+        uses: actions/checkout@v4
         with:
+          ref: main
           token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Smartdns GFWList
-        run: |
-          # GFW List
-          curl -sS https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt | \
-              base64 -d | sort -u | sed '/^$\|@@/d'| sed 's#!.\+##; s#|##g; s#@##g; s#http:\/\/##; s#https:\/\/##;' | \
-              sed '/apple\.com/d; /sina\.cn/d; /sina\.com\.cn/d; /baidu\.com/d; /qq\.com/d' | \
-              sed '/^[0-9]\+\.[0-9]\+\.[0-9]\+\.[0-9]\+$/d' | grep '^[0-9a-zA-Z\.-]\+$' | \
-              grep '\.' | sed 's#^\.\+##' | sort -u > /tmp/temp_gfwlist1
-          curl -sS https://raw.githubusercontent.com/hq450/fancyss/master/rules/gfwlist.conf | \
-              sed 's/ipset=\/\.//g; s/\/gfwlist//g; /^server/d' > /tmp/temp_gfwlist2
-          curl -sS https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/gfw.txt > /tmp/temp_gfwlist3
-          cat /tmp/temp_gfwlist1 /tmp/temp_gfwlist2 /tmp/temp_gfwlist3  | \
-              sort -u | sed 's/^\.*//g' | sed -e '/^$/d' > proxy-domain-list.conf
-          
-          # Update China List
-          accelerated_domains="$(curl -kLfsm 5 https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf)"
-          apple_china="$(curl -kLfsm 5 https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/refs/heads/master/apple.china.conf)"
-          google_china="$(curl -kLfsm 5 https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/refs/heads/master/google.china.conf)"
-          
-          domain_list="$accelerated_domains\n$apple_china\n$google_china"
-          echo -e "${domain_list}" | sort | uniq |sed -e 's/#.*//g' -e '/^$/d' -e 's/server=\///g' -e 's/\/114.114.114.114//g' | sort -u >direct-domain-list.conf
-          
-          mkdir -p /tmp/domain-lists
-          cp direct-domain-list.conf proxy-domain-list.conf /tmp/domain-lists/
 
-      - name: Push to main branch
+      - name: Generate and validate domain lists
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/domain-lists
         run: |
-          git config user.name "Action Bot"
+          set -euo pipefail
+
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+          mkdir -p "$OUTPUT_DIR"
+
+          # Download every source before touching the repository files.
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+            -o "$work_dir/gfwlist.txt" \
+            https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+            -o "$work_dir/fancyss-gfwlist.conf" \
+            https://raw.githubusercontent.com/hq450/fancyss/master/rules/gfwlist.conf
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+            -o "$work_dir/loyalsoldier-gfw.txt" \
+            https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/gfw.txt
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+            -o "$work_dir/accelerated-domains.china.conf" \
+            https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+            -o "$work_dir/apple.china.conf" \
+            https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/apple.china.conf
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 \
+            -o "$work_dir/google.china.conf" \
+            https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/google.china.conf
+
+          # International list: GFWList + fancyss + Loyalsoldier.
+          base64 -d "$work_dir/gfwlist.txt" | \
+            sed -e '/^[[:space:]]*$/d' -e '/^@@/d' -e 's/^!.*$//' | \
+            sed -e 's/^||//' -e 's/^|//' -e 's/^\.\+//' -e 's/\^$//' \
+                -e 's#^http://##' -e 's#^https://##' | \
+            sed '/apple\.com/d; /sina\.cn/d; /sina\.com\.cn/d; /baidu\.com/d; /qq\.com/d' | \
+            sed -E '/^([0-9]{1,3}\.){3}[0-9]{1,3}$/d' | \
+            grep -E '^[A-Za-z0-9._-]+$' | \
+            grep '\.' > "$work_dir/gfwlist.domains"
+
+          sed -nE 's#^[[:space:]]*ipset=/\.?([^/]+)/.*#\1#p' \
+            "$work_dir/fancyss-gfwlist.conf" > "$work_dir/fancyss.domains"
+
+          sed -E \
+            -e 's/\r$//' \
+            -e 's/^[[:space:]]+//' \
+            -e 's/[[:space:]]+$//' \
+            -e 's/^(domain|full):[[:space:]]*//' \
+            -e 's/^\.+//' \
+            -e 's/\^$//' \
+            "$work_dir/loyalsoldier-gfw.txt" > "$work_dir/loyalsoldier.domains"
+
+          cat "$work_dir/gfwlist.domains" \
+              "$work_dir/fancyss.domains" \
+              "$work_dir/loyalsoldier.domains" | \
+            sed -e 's/^\.\+//' -e 's/\.$//' | \
+            grep -E '^[A-Za-z0-9._-]+$' | \
+            grep '\.' | \
+            sed -E '/^([0-9]{1,3}\.){3}[0-9]{1,3}$/d' | \
+            sort -u > "$OUTPUT_DIR/proxy-domain-list.conf"
+
+          # China list from dnsmasq-china-list.
+          cat "$work_dir/accelerated-domains.china.conf" \
+              "$work_dir/apple.china.conf" \
+              "$work_dir/google.china.conf" | \
+            sed -nE 's#^[[:space:]]*server=/\.?([^/]+)/.*#\1#p' | \
+            sed -e 's/^\.\+//' -e 's/\.$//' | \
+            grep -E '^[A-Za-z0-9._-]+$' | \
+            sed -E '/^([0-9]{1,3}\.){3}[0-9]{1,3}$/d' | \
+            sort -u > "$OUTPUT_DIR/direct-domain-list.conf"
+
+          validate_list() {
+            file="$1"
+            label="$2"
+            minimum="$3"
+            require_dot="${4:-yes}"
+            count="$(wc -l < "$file")"
+            invalid=""
+
+            if [ ! -s "$file" ]; then
+              echo "::error::$label is empty" >&2
+              return 1
+            fi
+            if [ "$count" -lt "$minimum" ]; then
+              echo "::error::$label contains only $count lines; expected at least $minimum" >&2
+              return 1
+            fi
+
+            invalid="$(grep -nEv '^[A-Za-z0-9._-]+$' "$file" || true)"
+            if [ -n "$invalid" ]; then
+              echo "::error::$label contains unsafe domain entries:" >&2
+              printf '%s\n' "$invalid" | sed -n '1,10p' >&2
+              return 1
+            fi
+
+            if [ "$require_dot" = "yes" ]; then
+              invalid="$(grep -nEv '\.' "$file" || true)"
+              if [ -n "$invalid" ]; then
+                echo "::error::$label contains entries without a dot:" >&2
+                printf '%s\n' "$invalid" | sed -n '1,10p' >&2
+                return 1
+              fi
+            fi
+
+            invalid="$(grep -nE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' "$file" || true)"
+            if [ -n "$invalid" ]; then
+              echo "::error::$label contains raw IP addresses:" >&2
+              printf '%s\n' "$invalid" | sed -n '1,10p' >&2
+              return 1
+            fi
+
+            if [ "$(sort "$file" | uniq -d | wc -l)" -ne 0 ]; then
+              echo "::error::$label contains duplicate entries" >&2
+              return 1
+            fi
+          }
+
+          validate_list "$OUTPUT_DIR/proxy-domain-list.conf" "proxy domain list" 1000 yes
+          validate_list "$OUTPUT_DIR/direct-domain-list.conf" "direct domain list" 50000 no
+          echo "proxy domains: $(wc -l < "$OUTPUT_DIR/proxy-domain-list.conf")"
+          echo "direct domains: $(wc -l < "$OUTPUT_DIR/direct-domain-list.conf")"
+
+      - name: Commit and push changes
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/domain-lists
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          
-          # 切换到 main 分支
-          git checkout main
-          
-          # 拉取远程最新更改
-          git pull origin main --rebase || echo "Pull failed, continuing with local changes"
-          
-          # 复制生成的文件到当前目录
-          cp -f /tmp/domain-lists/direct-domain-list.conf ./smartdns/
-          cp -f /tmp/domain-lists/proxy-domain-list.conf ./smartdns/
-          
+          git fetch origin main
+          git rebase origin/main
+
+          install -m 0644 "$OUTPUT_DIR/direct-domain-list.conf" smartdns/direct-domain-list.conf
+          install -m 0644 "$OUTPUT_DIR/proxy-domain-list.conf" smartdns/proxy-domain-list.conf
+          ./scripts/validate.sh
           git add smartdns/direct-domain-list.conf smartdns/proxy-domain-list.conf
-          
-          # 检查是否有更改需要提交
+
           if git diff --staged --quiet; then
-            echo "No changes to commit"
+            echo "No domain list changes to commit"
           else
-            git commit -m "Update domain lists $(date '+%Y-%m-%d %H:%M:%S')"
-            # 推送到 main 分支
-            git push origin main
+            git commit -m "chore: update domain lists $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            git push origin HEAD:main
           fi

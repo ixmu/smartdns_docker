@@ -1,0 +1,24 @@
+name: smartdns
+
+services:
+  smartdns:
+    image: ${SMARTDNS_IMAGE:-docker.io/xlousp/smartdns:latest}
+    restart: unless-stopped
+    stop_grace_period: 10s
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+    volumes:
+      - "${SMARTDNS_CONFIG_DIR:-./smartdns}:/etc/smartdns"
+      - smartdns-data:/var/lib/smartdns
+      - smartdns-logs:/var/log/smartdns
+    healthcheck:
+      test: ["CMD-SHELL", "nslookup overbridgenet.com 127.0.0.1 >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  smartdns-data:
+  smartdns-logs:
